@@ -16,6 +16,17 @@ DATA_DIR = os.path.join(BASE_DIR, "..", "csv_euroleague")
 IMAGES_DIR = os.path.join(BASE_DIR, "images")
 os.makedirs(IMAGES_DIR, exist_ok=True)
 
+# Every table printed below is also kept here and written to one Excel file at the end,
+# one sheet per table (a bit like tabout in Stata)
+TABLES = {}
+
+
+def keep(name, table):
+    """Store a printed table under a sheet name (max 31 characters) and return it unchanged."""
+    TABLES[name] = table
+    return table
+
+
 SEASONS = [f'E{y}' for y in range(2015, 2026)]
 EASY_PARTS = ['fast_break_points', 'second_chance_points', 'turnover_points']
 EASY_COLS = ['easy_points'] + EASY_PARTS
@@ -64,10 +75,10 @@ comparison_scope = (comparison
                             easy_points_b=lambda d: easy_points(d, 'b')))
 
 print("=== Missing values check (within season scope) ===")
-print(comparison_scope[check_cols].isna().sum())
+print(keep('missing_values', comparison_scope[check_cols].isna().sum()))
 
 print("\n=== Games with at least one missing value, by season ===")
-print(comparison_scope.groupby('season_code')['any_missing'].sum())
+print(keep('missing_by_season', comparison_scope.groupby('season_code')['any_missing'].sum()))
 
 # ============================================================
 # 4. RESHAPE TO LONG FORMAT (one row per team per game), FLAG WIN/LOSS
@@ -94,7 +105,7 @@ result_avg = (team_long
               .mean()
               .round(2))
 print("\n=== Average points per game, Winners vs Losers ===")
-print(result_avg)
+print(keep('winners_vs_losers', result_avg))
 
 # ============================================================
 # 6. HOW OFTEN DOES THE TEAM WITH MORE EASY POINTS ACTUALLY WIN?
@@ -200,3 +211,12 @@ for spine in ax.spines.values():
 plt.tight_layout()
 fig_scatter.savefig(os.path.join(IMAGES_DIR, 'easy_points_vs_score_diff_scatter.png'), dpi=150, facecolor=fig_scatter.get_facecolor(), pad_inches=0.3)
 plt.show()
+
+# ============================================================
+# EXPORT: ALL PRINTED TABLES TO EXCEL, ONE SHEET PER TABLE
+# ============================================================
+
+with pd.ExcelWriter(os.path.join(BASE_DIR, "easy_points_tables.xlsx")) as xl:
+    for name, table in TABLES.items():
+        table.to_excel(xl, sheet_name=name)
+print(f"\nTables saved to easy_points_tables.xlsx ({len(TABLES)} sheets)")
