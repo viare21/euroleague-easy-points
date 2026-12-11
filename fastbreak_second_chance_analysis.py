@@ -1,4 +1,5 @@
 import pandas as pd
+import numpy as np
 import matplotlib.pyplot as plt
 import os
 
@@ -16,6 +17,8 @@ IMAGES_DIR = os.path.join(BASE_DIR, "images")
 os.makedirs(IMAGES_DIR, exist_ok=True)
 
 SEASONS = [f'E{y}' for y in range(2015, 2026)]
+EASY_PARTS = ['fast_break_points', 'second_chance_points', 'turnover_points']
+EASY_COLS = ['easy_points'] + EASY_PARTS
 
 # ============================================================
 # 1. LOAD DATA
@@ -28,15 +31,11 @@ header = pd.read_csv(os.path.join(DATA_DIR, "euroleague_header.csv"))
 # 2. DETERMINE THE WINNER OF EACH GAME (from header)
 # ============================================================
 
-games = header[header['season_code'].isin(SEASONS)][
-    ['game_id', 'season_code', 'team_id_a', 'team_id_b', 'score_a', 'score_b']
-].copy()
-
-games['winner_id'] = games.apply(
-    lambda row: row['team_id_a'] if row['score_a'] > row['score_b'] else row['team_id_b'],
-    axis=1
-)
-games['margin'] = (games['score_a'] - games['score_b']).abs()
+games = (header
+         .query("season_code in @SEASONS")
+         [['game_id', 'season_code', 'team_id_a', 'team_id_b', 'score_a', 'score_b']]
+         .assign(winner_id=lambda d: np.where(d['score_a'] > d['score_b'], d['team_id_a'], d['team_id_b']),
+                 margin=lambda d: (d['score_a'] - d['score_b']).abs()))
 
 print(f"Games in scope (E2015-E2025): {len(games)}")
 
@@ -45,72 +44,55 @@ print(f"Games in scope (E2015-E2025): {len(games)}")
 # PER TEAM PER GAME
 # ============================================================
 
-comparison_scope = comparison[comparison['game_id'].isin(games['game_id'])].copy()
-
 # ============================================================
 # 3.1 DATA QUALITY CHECK: make sure fast break / second chance /
 # turnover points are populated across the whole 2015-2025 range
 # ============================================================
 
-check_cols = [
-    'fast_break_points_a', 'fast_break_points_b',
-    'second_chance_points_a', 'second_chance_points_b',
-    'turnover_points_a', 'turnover_points_b'
-]
+check_cols = [f'{part}_{side}' for part in EASY_PARTS for side in ['a', 'b']]
+
+
+def easy_points(d, side):
+    """Fast break + second chance + turnover points for one side ('a' or 'b')."""
+    return d[[f'{part}_{side}' for part in EASY_PARTS]].sum(axis=1, min_count=len(EASY_PARTS))
+
+
+comparison_scope = (comparison
+                    .loc[lambda d: d['game_id'].isin(games['game_id'])]
+                    .assign(any_missing=lambda d: d[check_cols].isna().any(axis=1),
+                            easy_points_a=lambda d: easy_points(d, 'a'),
+                            easy_points_b=lambda d: easy_points(d, 'b')))
+
 print("=== Missing values check (within season scope) ===")
 print(comparison_scope[check_cols].isna().sum())
 
-comparison_scope['any_missing'] = comparison_scope[check_cols].isna().any(axis=1)
 print("\n=== Games with at least one missing value, by season ===")
 print(comparison_scope.groupby('season_code')['any_missing'].sum())
-
-comparison_scope['easy_points_a'] = (
-    comparison_scope['fast_break_points_a']
-    + comparison_scope['second_chance_points_a']
-    + comparison_scope['turnover_points_a']
-)
-comparison_scope['easy_points_b'] = (
-    comparison_scope['fast_break_points_b']
-    + comparison_scope['second_chance_points_b']
-    + comparison_scope['turnover_points_b']
-)
 
 # ============================================================
 # 4. RESHAPE TO LONG FORMAT (one row per team per game), FLAG WIN/LOSS
 # ============================================================
 
-side_a = comparison_scope[['game_id', 'team_id_a', 'easy_points_a', 'fast_break_points_a', 'second_chance_points_a', 'turnover_points_a']].rename(
-    columns={
-        'team_id_a': 'team_id',
-        'easy_points_a': 'easy_points',
-        'fast_break_points_a': 'fast_break_points',
-        'second_chance_points_a': 'second_chance_points',
-        'turnover_points_a': 'turnover_points'
-    }
-)
 
-side_b = comparison_scope[['game_id', 'team_id_b', 'easy_points_b', 'fast_break_points_b', 'second_chance_points_b', 'turnover_points_b']].rename(
-    columns={
-        'team_id_b': 'team_id',
-        'easy_points_b': 'easy_points',
-        'fast_break_points_b': 'fast_break_points',
-        'second_chance_points_b': 'second_chance_points',
-        'turnover_points_b': 'turnover_points'
-    }
-)
+def one_side(d, side):
+    """Columns of one side ('a' or 'b'), with the suffix removed."""
+    cols = ['team_id'] + EASY_COLS
+    return (d[['game_id'] + [f'{c}_{side}' for c in cols]]
+            .rename(columns={f'{c}_{side}': c for c in cols}))
 
-team_long = pd.concat([side_a, side_b], ignore_index=True)
 
-team_long = team_long.merge(games[['game_id', 'winner_id']], on='game_id', how='left')
-team_long['result'] = team_long.apply(
-    lambda row: 'Win' if row['team_id'] == row['winner_id'] else 'Loss', axis=1
-)
+team_long = (pd.concat([one_side(comparison_scope, 'a'), one_side(comparison_scope, 'b')], ignore_index=True)
+             .merge(games[['game_id', 'winner_id']], on='game_id', how='left')
+             .assign(result=lambda d: np.where(d['team_id'] == d['winner_id'], 'Win', 'Loss')))
 
 # ============================================================
 # 5. WINNERS vs LOSERS: AVERAGE EASY POINTS PER GAME
 # ============================================================
 
-result_avg = team_long.groupby('result')[['easy_points', 'fast_break_points', 'second_chance_points', 'turnover_points']].mean().round(2)
+result_avg = (team_long
+              .groupby('result')[EASY_COLS]
+              .mean()
+              .round(2))
 print("\n=== Average points per game, Winners vs Losers ===")
 print(result_avg)
 
@@ -118,18 +100,17 @@ print(result_avg)
 # 6. HOW OFTEN DOES THE TEAM WITH MORE EASY POINTS ACTUALLY WIN?
 # ============================================================
 
-pivot_easy = comparison_scope[['game_id', 'easy_points_a', 'easy_points_b']].merge(
-    games[['game_id', 'team_id_a', 'team_id_b', 'winner_id']], on='game_id', how='left'
-)
+pivot_easy = (comparison_scope[['game_id', 'easy_points_a', 'easy_points_b']]
+              .merge(games[['game_id', 'team_id_a', 'team_id_b', 'winner_id']], on='game_id', how='left')
+              .assign(easy_points_leader=lambda d: np.select(
+                  [d['easy_points_a'] > d['easy_points_b'],
+                   d['easy_points_b'] > d['easy_points_a']],
+                  [d['team_id_a'], d['team_id_b']],
+                  default='Tie')))
 
-pivot_easy['easy_points_leader'] = pivot_easy.apply(
-    lambda row: row['team_id_a'] if row['easy_points_a'] > row['easy_points_b']
-                else (row['team_id_b'] if row['easy_points_b'] > row['easy_points_a'] else 'Tie'),
-    axis=1
-)
-
-pivot_easy_no_tie = pivot_easy[pivot_easy['easy_points_leader'] != 'Tie'].copy()
-pivot_easy_no_tie['leader_won'] = pivot_easy_no_tie['easy_points_leader'] == pivot_easy_no_tie['winner_id']
+pivot_easy_no_tie = (pivot_easy
+                     .query("easy_points_leader != 'Tie'")
+                     .assign(leader_won=lambda d: d['easy_points_leader'] == d['winner_id']))
 
 leader_win_rate = pivot_easy_no_tie['leader_won'].mean() * 100
 print(f"\nGames where the 'easy points' leader also won the game: {leader_win_rate:.1f}%")
@@ -139,12 +120,10 @@ print(f"(Ties in easy points excluded: {len(pivot_easy) - len(pivot_easy_no_tie)
 # 7. CORRELATION: EASY POINTS DIFFERENTIAL vs FINAL SCORE DIFFERENTIAL
 # ============================================================
 
-comparison_scope = comparison_scope.merge(
-    games[['game_id', 'score_a', 'score_b']], on='game_id', how='left'
-)
-
-comparison_scope['easy_points_diff'] = comparison_scope['easy_points_a'] - comparison_scope['easy_points_b']
-comparison_scope['final_score_diff'] = comparison_scope['score_a'] - comparison_scope['score_b']
+comparison_scope = (comparison_scope
+                    .merge(games[['game_id', 'score_a', 'score_b']], on='game_id', how='left')
+                    .assign(easy_points_diff=lambda d: d['easy_points_a'] - d['easy_points_b'],
+                            final_score_diff=lambda d: d['score_a'] - d['score_b']))
 
 correlation = comparison_scope['easy_points_diff'].corr(comparison_scope['final_score_diff'])
 print(f"\nCorrelation (easy points differential vs final score differential): {correlation:.3f}")
@@ -165,18 +144,9 @@ fig_bar.patch.set_facecolor(BG_COLOR)
 ax.set_facecolor(BG_COLOR)
 
 categories = ['Fast break', 'Second chance', 'Turnover points', 'Easy points\n(combined)']
-win_vals = [
-    result_avg.loc['Win', 'fast_break_points'],
-    result_avg.loc['Win', 'second_chance_points'],
-    result_avg.loc['Win', 'turnover_points'],
-    result_avg.loc['Win', 'easy_points']
-]
-loss_vals = [
-    result_avg.loc['Loss', 'fast_break_points'],
-    result_avg.loc['Loss', 'second_chance_points'],
-    result_avg.loc['Loss', 'turnover_points'],
-    result_avg.loc['Loss', 'easy_points']
-]
+bar_cols = EASY_PARTS + ['easy_points']   # same order as the categories
+win_vals = result_avg.loc['Win', bar_cols].tolist()
+loss_vals = result_avg.loc['Loss', bar_cols].tolist()
 
 x = range(len(categories))
 width = 0.35
